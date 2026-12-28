@@ -79,11 +79,12 @@ test "columns say what they are" {
     provide { std.sys.Host } {
         let c = open(server())?
         defer c.close()
-        let a = c.query("select 1 as n, cast(1 as bit) as b, N'x' as [é t], 0x01 as x, 1.5 as d", 9)?
-        assert [k.name.clone() for k in a.columns] == ["n", "b", "é t", "x", "d"]
-        assert [k.is_number() for k in a.columns] == [true, false, false, false, true]
-        assert [k.is_bit() for k in a.columns] == [false, true, false, false, false]
-        assert [k.is_binary() for k in a.columns] == [false, false, false, true, false]
+        let a = c.query("select 1 as n, cast(1 as bit) as b, N'x' as [é t], 0x01 as x, 1.5 as d, sysdatetime() as t, getdate() as o, newid() as g", 9)?
+        assert [k.name.clone() for k in a.columns] == ["n", "b", "é t", "x", "d", "t", "o", "g"]
+        assert [k.is_number() for k in a.columns] == [true, false, false, false, true, false, false, false]
+        assert [k.is_bit() for k in a.columns] == [false, true, false, false, false, false, false, false]
+        assert [k.is_time() || k.is_guid() for k in a.columns] == [false, false, false, false, false, true, true, true] && a.columns[7].is_guid() && !a.columns[6].is_guid()
+        assert [k.is_binary() for k in a.columns] == [false, false, false, true, false, false, false, false]
     }
 }
 

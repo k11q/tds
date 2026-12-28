@@ -39,6 +39,12 @@ pub fn Column.is_number(c: Column) -> bool { match c.shape.code { 0x30 | 0x34 | 
 /// Whether the values are `0` and `1`, for no and yes.
 pub fn Column.is_bit(c: Column) -> bool { c.shape.code == 0x32 || c.shape.code == 0x68 }
 
+/// Whether the values are dates or times.
+pub fn Column.is_time(c: Column) -> bool { match c.shape.code { 0x28 | 0x29 | 0x2a | 0x2b | 0x3a | 0x3d | 0x6f => true, _ => false } }
+
+/// Whether the values are of the type `uniqueidentifier`.
+pub fn Column.is_guid(c: Column) -> bool { c.shape.code == 0x24 }
+
 pub fn Column.is_binary(c: Column) -> bool { match c.shape.code { 0xa5 | 0xad | 0x22 | 0xf0 => true, _ => false } }
 
 /// The value that `data` stands for, which is all of it.
