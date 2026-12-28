@@ -233,3 +233,17 @@ test "encryption is refused without a certificate that can be trusted" {
         }
     }
 }
+
+test "waiting for each event comes to an end" {
+    provide { std.sys.Host } {
+        let c = open(server())?
+        defer c.close()
+        for sql in ["select 1", "print 'x'", "waitfor delay '00:00:00.2' select 1"] {
+            c.start(sql)?
+            let waits: u64 = 0
+            while c.is_running() && waits < 50 { if c.ready(100)? { let _ = c.event()? } else { waits += 1 } }
+            assert waits < 50
+            assert c.ready(0)? && c.event()? is .End
+        }
+    }
+}

@@ -198,7 +198,8 @@ pub fn Conn.event(mut c: Conn) -> Event needs { std.sys.Net, std.sys.Poll, std.s
 
 /// Waits up to `ms` for the next event. If it returns true, `event` has something to read.
 pub fn Conn.ready(mut c: Conn, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if !c.running || c.left > 0 || c.rx.len() > c.at { return true }
+    // After the last packet, only the end is left, and nothing more arrives.
+    if !c.running || c.left > 0 || c.rx.len() > c.at || c.last && c.is_over() { return true }
     try { c.wire.peek(mut c.rx, ms)? } catch { e => { c.closed = true; c.running = false; fail e } }
 }
 
