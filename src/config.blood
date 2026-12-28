@@ -1,0 +1,66 @@
+namespace tds
+
+/// Where and how to connect.
+pub struct Config {
+    pub host: str
+    pub port: u16 = 1433
+    pub user: str
+    pub password: str = ""
+    /// Empty to choose none.
+    pub database: str = ""
+    /// Whether to use strict encryption, which is TLS from the first byte, and to check the server's certificate.
+    /// Without it, others on the network can read everything, also the password.
+    pub tls: bool = true
+    pub connect_timeout_ms: u64 = 15000
+    /// What the server shows as the name of this program.
+    pub app_name: str = "tds"
+}
+
+/// Reads `sqlserver://user:password@host:1433/database?sslmode=disable&connect_timeout=10`.
+/// `sslmode` can also be `require`, which is the default, or `verify-full`, which means the same.
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    let parsed = try { std.url.parse_view(url)? } catch { std.Malformed { .. } => fail Error.Config("The address is not valid.") }
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "sqlserver") && !std.text.eq_ignore_ascii_case(parsed.scheme, "mssql") {
+        fail Error.Config("The address must start with sqlserver://.")
+    }
+    let colon = parsed.userinfo.find(":") ?? parsed.userinfo.len()
+    let host = parsed.host.clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    let config = Config {
+        host: decode(host)?
+        port: parsed.port ?? 1433
+        user: decode(parsed.userinfo[0..colon].clone())?
+        password: if colon < parsed.userinfo.len() { decode(parsed.userinfo[colon + 1..parsed.userinfo.len()].clone())? } else { "" }
+        database: decode(if parsed.path.len() > 1 { parsed.path[1..parsed.path.len()].clone() } else { "" })?
+    }
+    if parsed.query is .Some(query) {
+        let options = "${query}"
+        for option in options.split("&") { if option != "" { set_option(mut config, option)? } }
+    }
+    if config.host == "" { fail Error.Config("The address has no host.") }
+    if config.user == "" { fail Error.Config("The address has no user.") }
+    config
+}
+
+priv fn set_option(mut config: Config, option: str) fails { Error } {
+    let equals = option.find("=") ?? option.len()
+    let name = option[0..equals].clone()
+    let value = if equals < option.len() { decode(option[equals + 1..option.len()].clone())? } else { "" }
+    if name == "sslmode" {
+        config.tls = match value {
+            "disable" => false
+            "require" | "verify-full" => true
+            _ => fail Error.Config("sslmode must be disable, require or verify-full.")
+        }
+    } else if name == "connect_timeout" {
+        let seconds = try { std.text.parse_u64(value)? } catch { _ => fail Error.Config("connect_timeout must be a number of seconds.") }
+        config.connect_timeout_ms = std.num.min(seconds, 86400) * 1000
+    } else { fail Error.Config("Unknown option in the address: ${name}") }
+}
+
+priv fn decode(text: str) -> str fails { Error } {
+    let out = ""
+    try { std.url.decode_component(text, mut out)? } catch { std.Malformed { .. } => fail Error.Config("The address has a wrong % code.") }
+    if out.contains("\0") { fail Error.Config("The address has a zero byte.") }
+    out
+}

@@ -1,0 +1,78 @@
+/// What the client does when a server, or someone in between, does not follow the rules.
+namespace tds
+
+/// An answer in one packet.
+priv fn packet(body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let size = body.len + 8
+    out.push_bytes([4, 1, (size >> 8).to_u8(), (size & 0xff).to_u8(), 0, 0, 1, 0])
+    out.push_bytes(body)
+    out
+}
+
+/// What a server says first. `encryption` is 2 if it cannot do it, and 3 if it insists.
+priv fn hello(encryption: u8) -> std.bytes.Bytes { packet([0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 17, 0, 0, 0, 0, 0, encryption]) }
+
+/// Why a client fails that connects to a server which only says `words`, and all that the client sent.
+priv fn talk(words: std.bytes.Bytes, options: str) -> (Option<Error>, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let heard = std.bytes.Bytes.new()
+    let why = scope {
+        let client = fork { refusal("sqlserver://me:secret@127.0.0.1:${port}/?connect_timeout=2&${options}", tls.TrustStore.new()) }
+        let _ = (try {
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, words.view_of())?
+            // Stays until the client gives up.
+            while std.sys.Net.recv_upto(peer, mut heard, 4096)? > 0 {}
+        }) is .Ok(_)
+        client.join_ok()
+    }
+    (why, heard)
+}
+
+test "a server that insists on encryption never gets the password without it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for encryption in [1u8, 3] {
+            let (why, heard) = talk(hello(encryption), "sslmode=disable")?
+            // Only the greeting was sent.
+            assert why == .Some(.Tls("The server only takes encrypted connections.")) && heard.len() == 26
+        }
+    }
+}
+
+test "a server that does not speak TLS gets nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (why, heard) = talk(hello(2), "sslmode=require")?
+        assert why is .Some(.Tls(_)) && heard.byte(0) == 22
+    }
+}
+
+test "another program, silence and nonsense are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let other = std.bytes.Bytes.new()
+        other.push_str("HTTP/1.1 400 Bad Request\r\n\r\n")
+        assert talk(other, "sslmode=disable")?.0 == .Some(.Protocol("This is not SQL Server."))
+        assert talk(packet([]), "sslmode=disable")?.0 is .Some(.Io(_))
+        assert talk(packet([1, 2]), "sslmode=disable")?.0 == .Some(.Protocol("This is not SQL Server."))
+        assert talk(std.bytes.Bytes.new(), "sslmode=disable")?.0 == .Some(.Io(LATE))
+        // After the login, first something unknown, and then a login answer that is too short.
+        for body in [[1u8, 0, 0, 0], [0xad, 1, 0, 7]] {
+            let words = hello(2)
+            words.push_bytes(packet(body).view_of())
+            assert talk(words, "sslmode=disable")?.0 is .Some(.Protocol(_))
+        }
+    }
+}
+
+test "a database at another address is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let words = hello(2)
+        // The new place is `a.b` with port 1444, and then the answer ends.
+        words.push_bytes(packet([0xe3, 16, 0, 20, 11, 0, 0, 0xa4, 5, 3, 0, 97, 0, 46, 0, 98, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).view_of())
+        assert talk(words, "sslmode=disable")?.0 == .Some(.Moved { host: "a.b", port: 1444 })
+    }
+}

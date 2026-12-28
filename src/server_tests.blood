@@ -1,0 +1,234 @@
+/// Tests against a real server. `check.sh` starts it; without it these are skipped.
+namespace tds
+
+priv fn server() -> str needs { std.r#test.Asserts, std.sys.Env } {
+    if std.sys.Env.var("TDS_TEST_URL") is .Some(url) { return url }
+    std.r#test.skip("no test server")
+    ""
+}
+
+/// The same server, with encryption.
+priv fn secure(url: str) -> str { url.replace("127.0.0.1", "localhost").replace("sslmode=disable", "") }
+
+priv fn open(url: str) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    connect_with_roots(Config.from_url(url)?, tls.TrustStore.new())?
+}
+
+priv fn authority() -> tls.TrustStore needs { std.sys.Fs } fails { Error } {
+    try { tls.TrustStore.from_pem(std.sys.Fs.read("testdata/ca.pem")?)? } catch { _ => fail Error.Tls("testdata/ca.pem cannot be read.") }
+}
+
+fn shown(v: Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Text(t) => t.clone()
+        .Bytes(b) => "0x${std.enc.hex_str(b)}"
+    }
+}
+
+/// The rows as text, with columns separated by `|`.
+priv fn rows(answer: Answer) -> Vec<str> { [std.text.join([shown(v) for v in row], "|") for row in answer.rows] }
+
+/// Why a connection fails, if it does.
+fn refusal(url: str, move roots: tls.TrustStore) -> Option<Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let c = connect_with_roots(Config.from_url(url)?, move roots)?
+        c.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "every type is read as the server means it" {
+    provide { std.sys.Host } {
+        let url = server()
+        let c = open(url)?
+        defer c.close()
+        // Each expression, and what it should give.
+        let cases: Vec<(str, str)> = [
+            ("cast(255 as tinyint)", "255"), ("cast(-32768 as smallint)", "-32768"), ("cast(-2147483648 as int)", "-2147483648")
+            ("cast(-9223372036854775808 as bigint)", "-9223372036854775808"), ("cast(1 as bit)", "1"), ("cast(0 as bit)", "0")
+            ("cast('-${"9".repeat(38)}' as decimal(38,0))", "-${"9".repeat(38)}"), ("cast(-0.05 as decimal(9,2))", "-0.05"), ("cast(1.5 as numeric(20,4))", "1.5000")
+            ("cast(-922337203685477.5808 as money)", "-922337203685477.5808"), ("cast(-1.5 as smallmoney)", "-1.5000")
+            ("cast(0.1 as float)", "0.1"), ("cast(0.1 as real)", "0.1")
+            ("cast('2024-02-29' as date)", "2024-02-29"), ("cast('9999-12-31' as date)", "9999-12-31"), ("cast('0001-01-01' as date)", "0001-01-01")
+            ("cast('23:59:59.1234567' as time)", "23:59:59.1234567"), ("cast('01:02:03' as time(0))", "01:02:03")
+            ("cast('2026-01-02 03:04:05.6789012' as datetime2)", "2026-01-02 03:04:05.6789012"), ("cast('2026-01-02 03:04:05.12' as datetime2(2))", "2026-01-02 03:04:05.12")
+            ("cast('2026-01-02 03:04:05.997' as datetime)", "2026-01-02 03:04:05.997"), ("cast('1753-01-01' as datetime)", "1753-01-01 00:00:00.000")
+            ("cast('2026-01-02 03:04:00' as smalldatetime)", "2026-01-02 03:04:00")
+            ("cast('2026-01-01 00:30:00 +02:00' as datetimeoffset(0))", "2026-01-01 00:30:00 +02:00"), ("cast('2026-01-01 23:30:00.5 -03:30' as datetimeoffset(3))", "2026-01-01 23:30:00.500 -03:30")
+            ("cast('00112233-4455-6677-8899-aabbccddeeff' as uniqueidentifier)", "00112233-4455-6677-8899-AABBCCDDEEFF")
+            ("N'😀 é'", "😀 é"), ("cast(N'é€' as varchar(9)) collate SQL_Latin1_General_CP1_CI_AS", "é€"), ("cast(N'é' as nchar(3))", "é  ")
+            ("cast(N'é😀' collate Latin1_General_100_CI_AS_SC_UTF8 as varchar(20))", "é😀"), ("N''", ""), ("cast('' as varchar(max))", "")
+            ("replicate(cast(N'é' as nvarchar(max)), 100000)", "é".repeat(100000)), ("cast('old' as text)", "old"), ("cast(N'oldé' as ntext)", "oldé")
+            ("0x00ff", "0x00ff"), ("cast(0x01 as varbinary(max))", "0x01"), ("cast(0x02 as image)", "0x02"), ("cast(0x03 as binary(2))", "0x0300")
+            ("cast(N'<a>é</a>' as xml)", "<a>é</a>"), ("cast('{\"a\":1}' as json)", "{\"a\":1}"), ("cast('/1/2/' as hierarchyid)", "0x5b40"), ("cast('[1,2.5]' as vector(2))", "[1.0000000e+000,2.5000000e+000]")
+            ("cast(cast(1.50 as decimal(9,2)) as sql_variant)", "1.50"), ("cast(N'v' as sql_variant)", "v"), ("cast(cast('2026-01-02' as date) as sql_variant)", "2026-01-02")
+        ]
+        for (sql, want) in cases {
+            // With a NULL after it, which shows that the value ended where it should.
+            let got: Vec<str> = try { rows(c.query("select ${sql} as a, cast(null as int) as b, 7 as c", 9)?) } catch { e => ["${e}"] }
+            if got != ["${want}|NULL|7"] { std.r#test.fail_msg("${sql}: ${got[0]}") }
+        }
+        for name in ["int", "bit", "decimal(9,2)", "money", "float", "date", "time", "datetime2", "datetime", "datetimeoffset", "uniqueidentifier", "varchar(9)", "nvarchar(max)", "text", "varbinary(9)", "image", "xml", "json", "sql_variant", "geometry"] {
+            assert rows(c.query("select cast(null as ${name}), 7", 9)?) == ["NULL|7"]
+        }
+    }
+}
+
+test "columns say what they are" {
+    provide { std.sys.Host } {
+        let c = open(server())?
+        defer c.close()
+        let a = c.query("select 1 as n, cast(1 as bit) as b, N'x' as [é t], 0x01 as x, 1.5 as d", 9)?
+        assert [k.name.clone() for k in a.columns] == ["n", "b", "é t", "x", "d"]
+        assert [k.is_number() for k in a.columns] == [true, false, false, false, true]
+        assert [k.is_bit() for k in a.columns] == [false, true, false, false, false]
+        assert [k.is_binary() for k in a.columns] == [false, false, false, true, false]
+    }
+}
+
+test "several results, counts, messages and errors in one batch" {
+    provide { std.sys.Host } {
+        let c = open(server())?
+        defer c.close()
+        c.start("create table #t(a int); insert #t values (1), (2), (3); select a from #t where a > 1; print N'héllo'; select N'x' as b where 1 = 0")?
+        assert (try c.start("select 1")) is .Err(.Config(_))
+        let seen: Vec<str> = []
+        loop {
+            let e = c.event()?
+            match e {
+                .Columns(columns) => seen.push("columns ${columns[0].name}")
+                .Row(row) => seen.push("row ${shown(row[0])}")
+                .Done(n) => seen.push("done ${n ?? 99}")
+                .End => break
+            }
+        }
+        assert [s.clone() for s in seen if s != "done 99"] == ["done 3", "columns a", "row 2", "row 3", "done 2", "columns b", "done 0"]
+        assert c.take_messages() == ["héllo"] && c.take_messages().is_empty()
+        // What ran before the error has happened, and the connection still works.
+        assert (try c.query("insert #t values (4);\nselect 1/0; insert #t values (5)", 9)) is .Err(.Server { number: 8134, line: 2, .. })
+        assert rows(c.query("select count(*) from #t", 9)?) == ["5"]
+        let some = c.query("select a from #t order by a", 2)?
+        assert rows(some) == ["1", "2"] && some.more
+        assert c.query("update #t set a = 0 where a < 3", 0)?.changed == 2
+        assert (try c.query("selec 1", 9)) is .Err(.Server { .. }) && rows(c.query("", 9)?).is_empty()
+    }
+}
+
+test "transactions are followed" {
+    provide { std.sys.Host } {
+        let c = open(server())?
+        defer c.close()
+        let _ = c.query("create table #t(a int)", 0)?
+        assert !c.in_transaction()
+        let _ = c.query("begin transaction", 0)?
+        assert c.in_transaction()
+        let _ = c.query("insert #t values (1)", 0)?
+        let _ = c.query("rollback", 0)?
+        assert !c.in_transaction() && rows(c.query("select count(*) from #t", 1)?) == ["0"]
+        let _ = c.query("begin transaction; insert #t values (1); commit", 0)?
+        assert !c.in_transaction() && rows(c.query("select count(*) from #t", 1)?) == ["1"]
+        // Such an error ends the transaction too.
+        let _ = c.query("set xact_abort on; begin transaction", 0)?
+        assert (try c.query("select 1/0", 0)) is .Err(_) && !c.in_transaction()
+    }
+}
+
+test "values are never SQL" {
+    provide { std.sys.Host } {
+        let c = open(server())?
+        defer c.close()
+        for text in ["it's", "'; drop table x; --", "a\\\nb", "a\\\r\nb", "\\", "😀", "@p1", ""] {
+            assert rows(c.query(with_values("select @p1, len(@p1 + N'.') - 1, @p2", [.Some(text.clone()), .None]), 1)?)[0].starts_with("${text}|")
+        }
+        assert rows(c.query(with_values("select 1 where @p1 = 5 and @p2 = cast('2026-01-02' as date)", [.Some("5"), .Some("2026-01-02")]), 1)?) == ["1"]
+    }
+}
+
+test "a statement is stopped, and the connection still works" {
+    provide { std.sys.Host } {
+        let c = open(server())?
+        defer c.close()
+        c.start("waitfor delay '00:01:00'")?
+        assert !c.ready(50)?
+        c.cancel()?
+        assert (try c.event()) is .Err(.Stopped) && c.event()? is .End
+        assert rows(c.query("select 1", 1)?) == ["1"]
+        // In the middle of a long result, and after everything arrived.
+        c.start("select a.object_id from sys.all_objects a cross join sys.all_objects b")?
+        for _ in 0..1000 { let _ = c.event()? }
+        c.cancel()?
+        c.cancel()?
+        let failed = false
+        while !failed { if (try c.event()) is .Err(e) { assert e == .Stopped; failed = true } }
+        c.start("select 5")?
+        assert c.ready(10000)?
+        c.cancel()?
+        while c.is_running() { let _ = (try c.event()) is .Ok(_) }
+        assert rows(c.query("select 2", 1)?) == ["2"]
+        // Nothing runs, so there is nothing to stop.
+        c.cancel()?
+        assert rows(c.query("select 3", 1)?) == ["3"]
+    }
+}
+
+test "long statements and many rows" {
+    provide { std.sys.Host } {
+        let c = open(server())?
+        defer c.close()
+        let long = "x".repeat(300000)
+        assert rows(c.query("select len('${long}')", 1)?) == ["300000"]
+        c.start("select top 100000 row_number() over (order by (select 1)), replicate('x', 100) from sys.all_objects a cross join sys.all_objects b")?
+        let count: u64 = 0
+        loop {
+            let e = c.event()?
+            if e is .End { break }
+            if e is .Row(_) { count += 1 }
+        }
+        assert count == 100000
+    }
+}
+
+test "a wrong password, database or address is refused" {
+    provide { std.sys.Host } {
+        let url = server()
+        assert refusal(url.replace(":Test-1234@", ":wrong@"), tls.TrustStore.new()) is .Some(.Server { number: 18456, .. })
+        assert refusal(url.replace("/master?", "/missing?"), tls.TrustStore.new()) is .Some(.Server { number: 4060, .. })
+        assert refusal("sqlserver://me@127.0.0.1:1?sslmode=disable", tls.TrustStore.new()) is .Some(.Io(_))
+    }
+}
+
+test "strict encryption, and other ways to log in" {
+    provide { std.sys.Host } {
+        let url = server()
+        let admin = open(url)?
+        defer admin.close()
+        let _ = admin.query("if suser_id('tds_login') is not null drop login tds_login; create login tds_login with password = N'pä ß😀1', check_policy = off", 0)?
+        let other = url.replace("sa:Test-1234@", "tds_login:p%C3%A4%20%C3%9F%F0%9F%98%801@")
+        for (address, encrypted) in [(url.clone(), "FALSE"), (secure(url), "TRUE"), (other.clone(), "FALSE"), (secure(other), "TRUE")] {
+            let c = connect_with_roots(Config { app_name: "tests", ..Config.from_url(address)? }, authority()?)?
+            defer c.close()
+            assert rows(c.query("select app_name(), db_name()", 1)?) == ["tests|master"] && c.server_version().starts_with("17.0.")
+            if address.contains("sa:") { assert rows(c.query("select encrypt_option from sys.dm_exec_connections where session_id = @@spid", 1)?) == [encrypted.clone()] }
+            // More than one packet each way.
+            assert rows(c.query("select '${"y".repeat(50000)}'", 1)?)[0].len() == 50000
+        }
+    }
+}
+
+test "encryption is refused without a certificate that can be trusted" {
+    provide { std.sys.Host } {
+        let url = server()
+        assert refusal(secure(url), tls.TrustStore.new()) is .Some(.Tls(_))
+        assert refusal(secure(url).replace("localhost", "127.0.0.1"), authority()?) is .Some(.Tls(_))
+        let config = Config.from_url(secure(url))?
+        for (host, works) in [("localhost", true), ("elsewhere.example", false)] {
+            let socket = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, config.port), .None)?
+            let opened = try connect_over(Config { host: host.clone(), ..config.clone() }, move socket, authority()?)
+            match move opened {
+                .Ok(conn) => { conn.close(); assert works }
+                .Err(e) => assert !works && e is .Tls(_)
+            }
+        }
+    }
+}

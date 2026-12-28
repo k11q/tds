@@ -1,0 +1,19 @@
+namespace tds
+
+test "an address is read in full" {
+    let c = Config.from_url("sqlserver://me:p%40ss%3A@db.example:3307/my%20shop?sslmode=disable&connect_timeout=3")?
+    assert c.host == "db.example" && c.port == 3307 && c.user == "me" && c.password == "p@ss:" && c.database == "my shop"
+    assert !c.tls && c.connect_timeout_ms == 3000
+}
+
+test "the parts that may be left out" {
+    let c = Config.from_url("mssql://me@[::1]")?
+    assert c.host == "::1" && c.port == 1433 && c.user == "me" && c.password == "" && c.database == ""
+    assert c.tls && c.connect_timeout_ms == 15000
+}
+
+test "wrong addresses are refused" {
+    for url in ["", "nonsense", "postgres://me@h", "sqlserver://h", "sqlserver://me@", "sqlserver://me@h?sslmode=prefer", "sqlserver://me@h?connect_timeout=x", "sqlserver://me@h?typo=1", "sqlserver://m%00e@h", "sqlserver://m%zz@h"] {
+        assert (try Config.from_url(url)) is .Err(.Config(_))
+    }
+}

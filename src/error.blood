@@ -1,0 +1,19 @@
+namespace tds
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The server refused something. `class` is how bad it is. After less than 20 the connection still works.
+    Server { number: i32, class: u8, line: u32, message: str }
+    /// `Conn.cancel` stopped the statement.
+    Stopped
+    /// The address or an option is wrong.
+    Config(str)
+    Tls(str)
+    Io(str)
+    /// This database is at another address, such as in Azure.
+    Moved { host: str, port: u16 }
+    /// The server sent something that does not follow the protocol.
+    Protocol(str)
+    /// An earlier error ended the connection.
+    Closed
+}

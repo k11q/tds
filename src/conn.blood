@@ -1,0 +1,492 @@
+namespace tds
+
+priv const BATCH: u8 = 1
+priv const CANCEL: u8 = 6
+priv const LOGIN: u8 = 16
+priv const PRELOGIN: u8 = 18
+/// The largest value to accept, so that a server cannot fill the memory with one.
+priv const MAX_VALUE: u64 = 256 * 1024 * 1024
+
+pub linear struct Conn {
+    priv wire: Wire
+    /// Bytes as they came, and how many of them were used.
+    priv rx: std.bytes.Bytes
+    priv at: u64 = 0
+    /// How much is left of the packet that starts at `at`, and whether it is the last one of an answer.
+    priv left: u64 = 0
+    priv last: bool = true
+    /// The size of packets to send.
+    priv size: u64 = 4096
+    /// The server's name for the open transaction, or 0.
+    priv transaction: u64 = 0
+    priv columns: Vec<Column> = []
+    priv running: bool = false
+    priv cancelled: bool = false
+    /// The first error of the statement. The server can send more after it.
+    priv problem: Option<Error> = .None
+    priv messages: Vec<str> = []
+    priv version: str = ""
+    priv closed: bool = false
+}
+
+/// What a statement gives, piece by piece.
+@derive(Eq, Show)
+pub enum Event {
+    /// A result starts.
+    Columns(Vec<Column>)
+    Row(Vec<Value>)
+    /// A statement ended. It says how many rows it found or changed, if it knows.
+    Done(Option<u64>)
+    /// Nothing comes any more.
+    End
+}
+
+/// `columns` is empty for a statement without a result.
+@derive(Eq, Show)
+pub struct Answer {
+    pub columns: Vec<Column> = []
+    pub rows: Vec<Vec<Value>> = []
+    /// Rows were left out.
+    pub more: bool = false
+    pub changed: u64 = 0
+}
+
+/// Connects, and trusts the certificates that this computer trusts.
+pub fn connect(config: Config) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots = if config.tls { try { tls.TrustStore.system()? } catch { e => fail Error.Tls("${e}") } } else { tls.TrustStore.new() }
+    connect_with_roots(config, move roots)?
+}
+
+/// Connects, and trusts only the certificates in `roots`.
+pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = deadline(config.connect_timeout_ms)
+    start(config, dial(config.host, config.port, until)?, move roots, until)?
+}
+
+/// Connects over `socket`, which is already open, such as one to a tunnel. TLS still checks that the server
+/// is `config.host`. If this fails, the socket is closed.
+pub fn connect_over(config: Config, move socket: std.os.Fd, move roots: tls.TrustStore) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = deadline(config.connect_timeout_ms)
+    start(config, wire(move socket)?, move roots, until)?
+}
+
+priv fn start(config: Config, move plain: Wire, move roots: tls.TrustStore, until: u64) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w = if config.tls { (move plain).secure(config.host, move roots, until)? } else { plain }
+    let c = Conn { wire: w, rx: std.bytes.Bytes.new() }
+    let done: Result<(), Error> = try {
+        c.send(PRELOGIN, prelogin(), until)?
+        check_prelogin(c.message(until)?, config.tls)?
+        c.send(LOGIN, login(config)?, until)?
+        c.running = true
+        while c.token(until)? != .End {}
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done is .Err(e) { c.drop(); fail e }
+    move c
+}
+
+/// Says that this client either is encrypted already, or cannot do it.
+priv fn prelogin() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // Each part has a kind, a place and a length, with the high byte first.
+    out.push_bytes([0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff])
+    out.push_bytes([17, 0, 0, 0, 0, 0, 2])
+    out
+}
+
+priv fn check_prelogin(answer: std.bytes.Bytes, encrypted: bool) fails { Error } {
+    let at: u64 = 0
+    while at + 5 <= answer.len() && answer.byte(at) != 0xff {
+        let place = answer.byte(at + 1).to_u64() << 8 | answer.byte(at + 2).to_u64()
+        if answer.byte(at) == 1 && place < answer.len() && !encrypted && (answer.byte(place) == 1 || answer.byte(place) == 3) { fail Error.Tls("The server only takes encrypted connections.") }
+        at += 5
+    }
+    if at >= answer.len() || at == 0 { fail Error.Protocol("This is not SQL Server.") }
+}
+
+/// The message that logs in.
+priv fn login(config: Config) -> std.bytes.Bytes fails { Error } {
+    for text in [config.user.clone(), config.password.clone(), config.database.clone(), config.host.clone(), config.app_name.clone()] { if std.utf16.utf8_to_utf16(text).len() > 128 { fail Error.Config("A name or the password is too long for SQL Server.") } }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(0x74000004)
+    head.push_u32_le(16384)
+    head.push_bytes([0; 12])
+    // The database must exist. Behave as programs expect it, and know that there is a list of features.
+    head.push_bytes([0xe0, 0x02, 0, 0x10])
+    head.push_bytes([0; 8])
+    let data = std.bytes.Bytes.new()
+    let start: u64 = 94
+    let hidden = std.bytes.Bytes.new()
+    for b in utf16(config.password).into_vec() { hidden.push_byte((b << 4 | b >> 4) ^ 0xa5) }
+    add(mut head, mut data, start, utf16(""))
+    add(mut head, mut data, start, utf16(config.user))
+    add(mut head, mut data, start, hidden)
+    add(mut head, mut data, start, utf16(config.app_name))
+    add(mut head, mut data, start, utf16(config.host))
+    // Where the place of the features is. They come last.
+    head.push_u16_le((start + data.len()).to_u16())
+    head.push_u16_le(4)
+    let later = data.len()
+    data.push_u32_le(0)
+    add(mut head, mut data, start, utf16("tds"))
+    add(mut head, mut data, start, utf16(""))
+    add(mut head, mut data, start, utf16(config.database))
+    head.push_bytes([0; 6])
+    for _ in 0..3 { add(mut head, mut data, start, utf16("")) }
+    head.push_u32_le(0)
+    let features = start + data.len()
+    // Send UTF-8 as it is.
+    data.push_bytes([0x0a, 1, 0, 0, 0, 1, 0xff])
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((start + data.len()).to_u32())
+    out.push_bytes(head.view_of())
+    out.push_bytes(data.view_range(0, later))
+    out.push_u32_le(features.to_u32())
+    out.push_bytes(data.view_range(later + 4, data.len()))
+    out
+}
+
+/// Adds `text`, and in `head` its place and how many letters it has.
+priv fn add(mut head: std.bytes.Bytes, mut data: std.bytes.Bytes, start: u64, text: std.bytes.Bytes) {
+    head.push_u16_le((start + data.len()).to_u16())
+    head.push_u16_le((text.len() / 2).to_u16())
+    data.push_bytes(text.view_of())
+}
+
+priv fn utf16(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(text) { out.push_u16_le(unit) }
+    out
+}
+
+/// What the server calls itself, such as "17.0.1000".
+pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
+
+/// Whether a transaction is open.
+pub fn Conn.in_transaction(c: Conn) -> bool { c.transaction != 0 }
+
+/// What the server said besides its results, such as with `print`, since this was last asked.
+pub fn Conn.take_messages(mut c: Conn) -> Vec<str> { std.mem.replace(mut c.messages, []) }
+
+/// Runs statements that belong together. Read its events until `End` before you use the connection for
+/// something else.
+pub fn Conn.start(mut c: Conn, sql: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.closed { fail Error.Closed }
+    if c.running { fail Error.Config("Read all of the last statement first.") }
+    let out = std.bytes.Bytes.new()
+    // Which transaction this belongs to.
+    out.push_u32_le(22)
+    out.push_u32_le(18)
+    out.push_u16_le(2)
+    out.push_u64_le(c.transaction)
+    out.push_u32_le(1)
+    out.push_bytes(utf16(sql).view_of())
+    if (try c.send(BATCH, out, NEVER)) is .Err(e) { c.closed = true; fail e }
+    c.running = true
+    c.cancelled = false
+}
+
+/// The next event of what `start` ran. An error comes at the end, after all that the server still sent.
+pub fn Conn.event(mut c: Conn) -> Event needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !c.running { return .End }
+    try { c.token(NEVER)? } catch { e => { if c.running { c.closed = true; c.running = false }; fail e } }
+}
+
+/// Waits up to `ms` for the next event. If it returns true, `event` has something to read.
+pub fn Conn.ready(mut c: Conn, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !c.running || c.left > 0 || c.rx.len() > c.at { return true }
+    try { c.wire.peek(mut c.rx, ms)? } catch { e => { c.closed = true; c.running = false; fail e } }
+}
+
+/// Whether a statement still has events.
+pub fn Conn.is_running(c: Conn) -> bool { c.running }
+
+/// Asks the server to stop. Go on reading: `event` then fails with `Stopped`, also if the statement was just done.
+pub fn Conn.cancel(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !c.running || c.cancelled { return }
+    c.cancelled = true
+    c.send(CANCEL, std.bytes.Bytes.new(), NEVER)?
+}
+
+/// Runs statements, and keeps up to `max_rows` rows of the last result. The server still sends the others,
+/// so use `top` for large tables.
+pub fn Conn.query(mut c: Conn, sql: str, max_rows: u64) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.start(sql)?
+    let out = Answer {}
+    loop {
+        let e = c.event()?
+        match e {
+            .Columns(columns) => out = Answer { columns: columns.clone(), changed: out.changed }
+            .Row(row) => if out.rows.len() == max_rows { out.more = true } else { out.rows.push(row.clone()) }
+            .Done(.Some(n)) => out.changed = n
+            .Done(.None) => {}
+            .End => return out
+        }
+    }
+}
+
+/// `sql` with a value for each of `@p1`, `@p2` and so on. `None` is NULL, and the server converts text to other types.
+pub fn with_values(sql: str, values: [Option<str>]) -> str {
+    if values.len == 0 { return sql.clone() }
+    let names = std.text.join(["@p${i + 1} nvarchar(max)" for i in 0..values.len], ", ")
+    let given = std.text.join([if v is .Some(text) { quoted(text) } else { "null" } for v in values], ", ")
+    "exec sp_executesql ${quoted(sql)}, N'${names}', ${given}"
+}
+
+/// `text` for use in SQL. SQL Server drops a backslash at the end of a line together with the line's end, so
+/// there each gets a second one.
+pub fn quoted(text: str) -> str { "N'${text.replace("'", "''").replace("\\\r\n", "\\\\\r\n\r\n").replace("\\\n", "\\\\\n\n")}'" }
+
+/// The next event, up to and with the end of the answer.
+priv fn Conn.token(mut c: Conn, until: u64) -> Event needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        if c.left == 0 && c.last && c.is_over() {
+            c.running = false
+            c.last = false
+            if std.mem.replace(mut c.problem, .None) is .Some(e) {
+                if e is .Server { class, .. } && class >= 20 { c.closed = true }
+                fail e
+            }
+            return .End
+        }
+        match c.number(1, until)? {
+            0x81 => {
+                let count = c.number(2, until)?
+                c.columns = []
+                if count == 0xffff { continue }
+                for _ in 0..count { c.columns.push(c.column(until)?) }
+                return .Columns(c.columns.clone())
+            }
+            0xd1 => {
+                let row: Vec<Value> = []
+                for i in 0..c.columns.len() { let shape = c.columns[i].shape; row.push(c.value(shape, until)?) }
+                return .Row(row)
+            }
+            0xd2 => {
+                let nulls = c.bytes((c.columns.len() + 7) / 8, until)?
+                let row: Vec<Value> = []
+                for i in 0..c.columns.len() {
+                    if nulls[i / 8] >> (i % 8).to_u8() & 1 == 1 { row.push(.Null); continue }
+                    let shape = c.columns[i].shape
+                    row.push(c.value(shape, until)?)
+                }
+                return .Row(row)
+            }
+            0xfd | 0xfe | 0xff => {
+                let status = c.number(2, until)?
+                let _ = c.number(2, until)?
+                let count = c.number(8, until)?
+                if status & 0x20 != 0 { c.problem = .Some(.Stopped); c.cancelled = false }
+                // One that failed or was stopped has no count.
+                if status & 0x22 == 0 { return .Done(if status & 0x10 != 0 { .Some(count) } else { .None }) }
+            }
+            0xaa => {
+                let e = c.said(until)?
+                if c.problem is .None { c.problem = .Some(e) }
+            }
+            0xab => if c.said(until)? is .Server { number, message, .. } && number != 5701 && number != 5703 { c.messages.push(message) }
+            0xe3 => c.changed(until)?
+            0xad => {
+                let len = c.number(2, until)?
+                let data = c.bytes(len, until)?
+                if len < 10 { fail Error.Protocol("The server's login answer is not valid.") }
+                c.version = "${data[len - 4]}.${data[len - 3]}.${data[len - 2].to_u64() << 8 | data[len - 1].to_u64()}"
+            }
+            0xae => while c.number(1, until)? != 0xff { let len = c.number(4, until)?; let _ = c.bytes(len, until)? }
+            0x79 => { let _ = c.number(4, until)? }
+            0xac => {
+                // The value of a parameter, which nobody asked for.
+                let _ = c.number(2, until)?
+                let _ = c.name(1, until)?
+                let _ = c.number(1, until)?
+                let _ = c.number(6, until)?
+                let shape = c.shape(until)?
+                let _ = c.value(shape, until)?
+            }
+            0xa4 | 0xa5 | 0xa9 | 0xed => { let len = c.number(2, until)?; let _ = c.bytes(len, until)? }
+            0xe4 | 0xee => { let len = c.number(4, until)?; let _ = c.bytes(len, until)? }
+            other => fail Error.Protocol("The server sent something that is not known: ${other}.")
+        }
+    }
+}
+
+/// Whether the answer that ended was the last one. After a stop, the server confirms that in one of its own.
+priv fn Conn.is_over(c: Conn) -> bool { !c.cancelled }
+
+/// An error or a message.
+priv fn Conn.said(mut c: Conn, until: u64) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = c.number(2, until)?
+    let number = c.number(4, until)?.to_u32().to_i32()
+    let _ = c.number(1, until)?
+    let class = c.number(1, until)?.to_u8()
+    let message = c.name(2, until)?
+    let _ = c.name(1, until)?
+    let _ = c.name(1, until)?
+    .Server { number, class, line: c.number(4, until)?.to_u32(), message }
+}
+
+/// Something about the connection changed.
+priv fn Conn.changed(mut c: Conn, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let len = c.number(2, until)?
+    let r = c.bytes(len, until)?
+    if len < 2 { return }
+    let n = r[1].to_u64()
+    match r[0] {
+        4 if len >= 2 + 2 * n => c.size = std.num.min(std.num.max(std.text.parse_u64(wide(r[2..2 + 2 * n])) ?? 4096, 512), 16384)
+        8 if n == 8 && len >= 10 => { c.transaction = 0; for i in 0..8 { c.transaction |= r[2 + i].to_u64() << (8 * i) } }
+        9 | 10 | 17 => c.transaction = 0
+        20 if len >= 8 => {
+            let letters = r[6].to_u64() | r[7].to_u64() << 8
+            if len >= 8 + 2 * letters { c.problem = .Some(.Moved { host: wide(r[8..8 + 2 * letters]), port: r[4].to_u16() | r[5].to_u16() << 8 }) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Conn.column(mut c: Conn, until: u64) -> Column needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = c.number(6, until)?
+    let shape = c.shape(until)?
+    // The old long types also say which table they are from.
+    if shape.code == 0x22 || shape.code == 0x23 || shape.code == 0x63 { for _ in 0..c.number(1, until)? { let _ = c.name(2, until)? } }
+    Column { name: c.name(1, until)?, shape }
+}
+
+priv fn Conn.shape(mut c: Conn, until: u64) -> Shape needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let s = Shape { code: c.number(1, until)?.to_u8() }
+    match s.code {
+        0x24 | 0x26 | 0x68 | 0x6d | 0x6e | 0x6f => s.size = c.number(1, until)?.to_u32()
+        0x6a | 0x6c => { s.size = c.number(2, until)?.to_u32(); s.scale = c.number(1, until)?.to_u8() }
+        0x29 | 0x2a | 0x2b => s.scale = c.number(1, until)?.to_u8()
+        0xa5 | 0xad => s.size = c.number(2, until)?.to_u32()
+        0xa7 | 0xaf | 0xe7 | 0xef => { s.size = c.number(2, until)?.to_u32(); s.collation = c.number(4, until)?.to_u32(); s.sort = c.number(1, until)?.to_u8() }
+        0x22 | 0x62 => s.size = c.number(4, until)?.to_u32()
+        0x23 | 0x63 => { s.size = c.number(4, until)?.to_u32(); s.collation = c.number(4, until)?.to_u32(); s.sort = c.number(1, until)?.to_u8() }
+        0xf1 => if c.number(1, until)? == 1 { let _ = c.name(1, until)?; let _ = c.name(1, until)?; let _ = c.name(2, until)? }
+        0xf0 => { let _ = c.number(2, until)?; for _ in 0..3 { let _ = c.name(1, until)? }; let _ = c.name(2, until)? }
+        _ => {}
+    }
+    if s.length() is .None { fail Error.Protocol("The server sent a type that is not known: ${s.code}.") }
+    s
+}
+
+priv fn Conn.value(mut c: Conn, s: Shape, until: u64) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let len: u64 = match s.length() ?? Length.Fixed(0) {
+        .Fixed(n) => n
+        .Byte => { let n = c.number(1, until)?; if n == 0 { return .Null }; n }
+        .Short => { let n = c.number(2, until)?; if n == 0xffff { return .Null }; n }
+        .Variant => { let n = c.number(4, until)?; if n == 0 { return .Null }; n }
+        .Old => {
+            let pointer = c.number(1, until)?
+            if pointer == 0 { return .Null }
+            let _ = c.bytes(pointer + 8, until)?
+            c.number(4, until)?
+        }
+        .Parts => {
+            let total = c.number(8, until)?
+            if total == std.u64.MAX { return .Null }
+            let all: Vec<u8> = []
+            loop {
+                let part = c.number(4, until)?
+                if part == 0 { return value_of(s, all)? }
+                if all.len() + part > MAX_VALUE { fail Error.Protocol("The server sent a value of more than 256 MB.") }
+                all.push_bytes(c.bytes(part, until)?)
+            }
+        }
+    }
+    if len > MAX_VALUE { fail Error.Protocol("The server sent a value of more than 256 MB.") }
+    value_of(s, c.bytes(len, until)?)?
+}
+
+/// Text with the count of its letters in front, in `size` bytes.
+priv fn Conn.name(mut c: Conn, size: u64, until: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let letters = c.number(size, until)?
+    wide(c.bytes(2 * letters, until)?)
+}
+
+priv fn Conn.number(mut c: Conn, size: u64, until: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out: u64 = 0
+    for i in 0..size {
+        if c.left == 0 { c.packet(until)? }
+        out |= c.rx.byte(c.at).to_u64() << (8 * i)
+        c.at += 1
+        c.left -= 1
+    }
+    out
+}
+
+/// The next bytes of the answer, from as many packets as it takes.
+priv fn Conn.bytes(mut c: Conn, count: u64, until: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out: Vec<u8> = []
+    while out.len() < count {
+        if c.left == 0 { c.packet(until)? }
+        let n = std.num.min(c.left, count - out.len())
+        out.push_bytes(c.rx.view_range(c.at, c.at + n))
+        c.at += n
+        c.left -= n
+    }
+    out
+}
+
+/// Goes to the next packet that has something in it.
+priv fn Conn.packet(mut c: Conn, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        c.fill(8, until)?
+        let size = c.rx.byte(c.at + 2).to_u64() << 8 | c.rx.byte(c.at + 3).to_u64()
+        if c.rx.byte(c.at) != 4 || size < 8 { fail Error.Protocol("This is not SQL Server.") }
+        c.last = c.rx.byte(c.at + 1) & 1 == 1
+        c.at += 8
+        c.left = size - 8
+        c.fill(c.left, until)?
+        if c.left > 0 { return }
+    }
+}
+
+/// Makes sure that `count` unread bytes have arrived.
+priv fn Conn.fill(mut c: Conn, count: u64, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.rx.len() - c.at >= count { return }
+    c.rx.consume(c.at)
+    c.at = 0
+    while c.rx.len() < count { c.wire.receive(mut c.rx, until)? }
+}
+
+/// All of an answer that is only bytes.
+priv fn Conn.message(mut c: Conn, until: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        c.packet(until)?
+        out.push_bytes(c.rx.view_range(c.at, c.at + c.left))
+        c.at += c.left
+        c.left = 0
+        if c.last { c.last = false; return out }
+    }
+}
+
+/// Sends a message, in as many packets as it takes.
+priv fn Conn.send(mut c: Conn, kind: u8, body: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let room = c.size - 8
+    let (at, number): (u64, u64) = (0, 1)
+    loop {
+        let len = std.num.min(body.len() - at, room)
+        let done = at + len == body.len()
+        let total = len + 8
+        let out = std.bytes.Bytes.with_capacity(total)
+        out.push_bytes([kind, if done { 1u8 } else { 0 }, (total >> 8).to_u8(), (total & 0xff).to_u8(), 0, 0, (number & 0xff).to_u8(), 0])
+        out.push_bytes(body.view_range(at, at + len))
+        // With encryption, the server hangs up if several packets come in one record.
+        c.wire.send(out, until)?
+        if done { return }
+        at += len
+        number += 1
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } { c.drop() }
+
+priv fn Conn.drop(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { wire, .. } = move c
+    (move wire).close()
+}

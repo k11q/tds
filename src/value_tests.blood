@@ -1,0 +1,47 @@
+namespace tds
+
+priv fn text(code: u8, scale: u8, data: [u8]) -> str fails { Error } { if value_of(Shape { code, scale }, data)? is .Text(t) { t } else { "?" } }
+
+test "numbers keep their sign and every digit" {
+    assert text(0x30, 0, [255])? == "255" && text(0x34, 0, [0xff, 0xff])? == "-1" && text(0x26, 0, [200])? == "200" && text(0x26, 0, [0, 0, 0, 0x80])? == "-2147483648"
+    assert text(0x7f, 0, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f])? == "9223372036854775807" && text(0x7f, 0, [0, 0, 0, 0, 0, 0, 0, 0x80])? == "-9223372036854775808"
+    assert text(0x6a, 2, [1, 150, 0, 0, 0])? == "1.50" && text(0x6a, 2, [0, 5, 0, 0, 0])? == "-0.05" && text(0x6c, 0, [1, 0, 0, 0, 0])? == "0"
+    let largest: [u8; 17] = [1, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x22, 0x8a, 0x09, 0x7a, 0xc4, 0x86, 0x5a, 0xa8, 0x4c, 0x3b, 0x4b]
+    assert text(0x6a, 0, largest)? == "9".repeat(38)
+    assert text(0x7a, 0, [0x10, 0x27, 0, 0])? == "1.0000" && text(0x3c, 0, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])? == "-0.0001"
+    assert text(0x3e, 0, [0x9a, 0x99, 0x99, 0x99, 0x99, 0x99, 0xb9, 0x3f])? == "0.1" && text(0x3b, 0, [0xcd, 0xcc, 0xcc, 0x3d])? == "0.1"
+    assert (try text(0x6a, 0, [1])) is .Err(_)
+}
+
+test "dates and times of every kind" {
+    assert date(0) == "0001-01-01" && date(3652058) == "9999-12-31" && date(TO_1900) == "1900-01-01" && date(730178) == "2000-02-29" && date(730179) == "2000-03-01"
+    assert time(863999999999, 7) == "23:59:59.9999999" && time(61, 0) == "00:01:01"
+    assert text(0x3d, 0, [0, 0, 0, 0, 1, 0, 0, 0])? == "1900-01-01 00:00:00.003" && text(0x3d, 0, [0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0])? == "1899-12-31 00:00:00.007"
+    assert text(0x3a, 0, [1, 0, 61, 0])? == "1900-01-02 01:01:00"
+    // Half an hour before midnight in UTC is the next day further east.
+    assert text(0x2b, 0, [0x78, 0x4a, 0x01, 0, 0, 0, 60, 0])? == "0001-01-02 00:30:00 +01:00"
+    assert text(0x2b, 0, [0, 0, 0, 1, 0, 0, 0xe2, 0xff])? == "0001-01-01 23:30:00 -00:30"
+    for code in [0x2au8, 0x2b, 0x3d] { assert (try text(code, 0, [1, 2])) is .Err(_) }
+}
+
+test "text is read in its own alphabet, or marked" {
+    assert wide([0x3d, 0xd8, 0, 0xde, 0x61, 0]) == "😀a"
+    let western = Shape { code: 0xa7, collation: 0x00d00409, sort: 52 }
+    assert narrow([0x61, 0xe9, 0x80], western) == "aé€" && narrow([0x81], western) == "\u{FFFD}"
+    assert narrow([0xe9], Shape { collation: 0x0419, ..western }) == "\u{FFFD}" && narrow([0xe9], Shape { sort: 30, ..western }) == "\u{FFFD}"
+    assert narrow([0xc3, 0xa9], Shape { collation: 0x04d00409, ..western }) == "é"
+    assert text(0x24, 0, [0x33, 0x22, 0x11, 0, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])? == "00112233-4455-6677-8899-AABBCCDDEEFF"
+}
+
+test "a value that brings its type, and one that lies about it" {
+    assert text(0x62, 0, [0x38, 0, 7, 0, 0, 0])? == "7" && text(0x62, 0, [0x6a, 2, 9, 2, 1, 150, 0, 0, 0])? == "1.50"
+    assert text(0x62, 0, [0xe7, 7, 9, 4, 0xd0, 0, 52, 4, 0, 0x61, 0])? == "a"
+    let bad: Vec<Vec<u8>> = [[0x38], [0x38, 9], [0x62, 0]]
+    for data in bad { assert (try value_of(Shape { code: 0x62 }, data)) is .Err(_) }
+}
+
+test "text in SQL ends where it should" {
+    assert quoted("it's") == "N'it''s'" && quoted("a\\\nb") == "N'a\\\\\n\nb'"
+    assert with_values("select 1", []) == "select 1"
+    assert with_values("select @p1, 'x'", [.Some("a'b"), .None]) == "exec sp_executesql N'select @p1, ''x''', N'@p1 nvarchar(max), @p2 nvarchar(max)', N'a''b', null"
+}

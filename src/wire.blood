@@ -1,0 +1,187 @@
+/// Moves bytes over TCP or TLS.
+namespace tds
+
+linear enum Link { Plain(std.os.Fd), Tls(tls.io.Stream) }
+
+/// Sockets do not block, so that waiting can stop at a deadline.
+linear struct Wire { priv link: Link, priv poll: std.sys.Poller }
+
+const LATE: str = "The server did not answer in time."
+/// No deadline.
+priv const NEVER: u64 = std.u64.MAX
+
+priv fn deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + timeout_ms * 1000000 }
+
+priv fn io(e: std.sys.IoError) -> Error { .Io("${e}") }
+
+priv fn dial(host: str, port: u16, until: u64) -> Wire needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let addresses: Vec<str> = if parse_ip(host) is .Some(_) { [host.clone()] } else { try { std.sys.Dns.resolve(host)? } catch { _ => fail Error.Io("There is no server called ${host}.") } }
+    let last = Error.Io("There is no server called ${host}.")
+    for address in addresses {
+        let .Some(ip) = parse_ip(address) else { continue }
+        let now = std.sys.Clock.now()
+        if now >= until { fail Error.Io(LATE) }
+        let left = until - now
+        let timeout = std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() }
+        let dialed: Result<std.os.Fd, Error> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(timeout))?) } catch { e => .Err(io(e)) }
+        match move dialed {
+            .Ok(fd) => return wire(move fd)?
+            .Err(e) => last = e
+        }
+    }
+    fail last
+}
+
+priv fn parse_ip(text: str) -> Option<std.sys.IpAddr> { try { .Some(std.sys.IpAddr.parse(text)?) } catch { std.Malformed { .. } => .None } }
+
+priv fn wire(move fd: std.os.Fd) -> Wire needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        Wire { link: .Plain(move fd), poll }
+    } catch { e => fail io(e) }
+}
+
+/// Waits until the socket may be ready.
+priv fn wait(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, writing: bool, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let want = std.sys.Interest.of(.Readable)
+    if writing { want = want.with(.Writable) }
+    let left: Option<u64> = .None
+    if until != NEVER {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Error.Io(LATE) }
+        left = .Some(until - now)
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)?
+        let _ = std.sys.Poll.wait(mut poll, mut events, left)?
+    } catch { e => if !e.is_interrupted() { fail io(e) } }
+}
+
+/// Continues with TLS on the same socket. Checks that the server is `host`, by a certificate in `roots`.
+fn Wire.secure(move w: Wire, host: str, move roots: tls.TrustStore, until: u64) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let Wire { link, poll } = move w
+    errdefer { std.sys.Poll.close(mut poll) ?? () }
+    let fd = match move link { .Plain(fd) => fd, .Tls(stream) => stream.into_fd() }
+    let ready: Result<(tls.ServerName, [u8; 32]), Error> = try {
+        let name = tls.ServerName.parse(host)?
+        let seed: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut seed, std.sys.Random.bytes(32)?)
+        .Ok((name, seed))
+    } catch {
+        tls.BadServerName {} => .Err(Error.Tls("${host} cannot be checked with TLS."))
+        _ => .Err(Error.Tls("There are no random numbers."))
+    }
+    let (name, seed) = match move ready {
+        .Ok(r) => r
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+    loop (hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots, alpn: ["tds/8.0"] }, move fd, seed, std.sys.Clock.wall())) {
+        // This closes the socket when it fails.
+        let step = try { hs.advance()? } catch { e => fail Error.Tls("${e}") }
+        match move step {
+            .Open { stream } => break Wire { link: .Tls(stream), poll }
+            .Waiting { hs: next } => {
+                let waited: Result<(), Error> = try { wait(mut poll, next.borrow_fd(), next.wants_write(), until)?; .Ok(()) } catch { e => .Err(e) }
+                if waited is .Err(e) { next.close(); fail e }
+                continue(next)
+            }
+        }
+    }
+}
+
+fn Wire.send(mut w: Wire, data: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    loop {
+        let sent: Option<u64> = match w.link {
+            .Plain(fd) => {
+                if at == data.len() { return }
+                try { .Some(std.sys.Net.send_from(fd, data, at)?) } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { fail io(e) } }
+            }
+            .Tls(_) => {
+                let done = at == data.len()
+                match tls_send(mut w.link, data, at)? {
+                    .Some(0) if done => return
+                    sent => sent
+                }
+            }
+        }
+        if sent is .Some(n) { at += n } else { w.wait_ready(true, until)? }
+    }
+}
+
+/// Encrypts and sends up to one record, or sends what is left of earlier ones when there is no more.
+/// `None` means the socket is full.
+priv fn tls_send(mut link: Link, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    let current = move link
+    let stream = match move current {
+        .Tls(stream) => stream
+        .Plain(fd) => { link = .Plain(move fd); fail Error.Closed }
+    }
+    if at == data.len() {
+        let flushed = stream.flush()
+        link = .Tls(stream)
+        return match flushed { .Done => .Some(0), .Pending => .None, .Failed { error } => fail Error.Tls("${error}") }
+    }
+    let (next, flow) = stream.write(data.view_range(at, std.num.min(data.len(), at + 16384)))
+    link = .Tls(next)
+    match flow { .Moved { n } => .Some(n), .Blocked => .None, .Ended => fail Error.Io("The server closed the connection."), .Failed { error } => fail Error.Tls("${error}") }
+}
+
+/// Reads what is already there, or else waits for up to `ms`. Returns whether something was added to `into`.
+fn Wire.peek(mut w: Wire, mut into: std.bytes.Bytes, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for last in [false, true] {
+        let got: Option<u64> = if w.link is .Plain(fd) {
+            try { .Some(std.sys.Net.recv_upto(fd, mut into, 65536)?) } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { fail io(e) } }
+        } else { tls_receive(mut w.link, mut into)? }
+        if got is .Some(n) { if n == 0 { fail Error.Io("The server closed the connection.") }; return true }
+        if !last && (try w.wait_ready(false, deadline(ms))) is .Err(e) && e != Error.Io(LATE) { fail e }
+    }
+    false
+}
+
+/// Adds at least one byte to `into`.
+fn Wire.receive(mut w: Wire, mut into: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let got: Option<u64> = if w.link is .Plain(fd) {
+            try { .Some(std.sys.Net.recv_upto(fd, mut into, 65536)?) } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { fail io(e) } }
+        } else { tls_receive(mut w.link, mut into)? }
+        match got {
+            .Some(0) => fail Error.Io("The server closed the connection.")
+            .Some(_) => return
+            .None => w.wait_ready(false, until)?
+        }
+    }
+}
+
+priv fn tls_receive(mut link: Link, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    let current = move link
+    let stream = match move current {
+        .Tls(stream) => stream
+        .Plain(fd) => { link = .Plain(move fd); fail Error.Closed }
+    }
+    let (next, flow) = stream.read(mut into)
+    link = .Tls(next)
+    match flow { .Moved { n } => .Some(n), .Blocked => .None, .Ended => .Some(0), .Failed { error } => fail Error.Tls("${error}") }
+}
+
+priv fn Wire.wait_ready(mut w: Wire, writing: bool, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    match w.link {
+        .Plain(fd) => wait(mut w.poll, fd.borrow(), writing, until)?
+        .Tls(stream) => wait(mut w.poll, stream.borrow_fd(), writing || stream.wants_write(), until)?
+    }
+}
+
+fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll } {
+    let Wire { link, poll } = move w
+    std.sys.Poll.close(mut poll) ?? ()
+    match move link {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd)
+        .Tls(stream) => stream.close()
+    }
+}
