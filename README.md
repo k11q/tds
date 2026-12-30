@@ -52,7 +52,8 @@ An address looks like `sqlserver://user:password@host:1433/database`.
 - Encryption is only what Microsoft calls *strict* (TDS 8), with TLS 1.3. SQL Server 2025 has it, and
   so should Azure SQL and SQL Server 2022 on Windows, which are not tested. Older servers only work
   without encryption.
-- Logs in with a user and password, not with Windows or Microsoft Entra accounts.
+- Logs in with a user and password, or with an access token of Microsoft Entra in `Config.token`, which was not tried with Azure yet. Not with
+  Windows accounts. Getting the token is up to you.
 - Text that is not Unicode is read if it is UTF-8 or Western European (Windows-1252). Letters of
   other alphabets in `varchar` become `�`. `nvarchar` always works.
 - `geometry`, `geography` and `hierarchyid` are given as bytes. `vector` is given as text.

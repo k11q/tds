@@ -6,6 +6,8 @@ pub struct Config {
     pub port: u16 = 1433
     pub user: str
     pub password: str = ""
+    /// An access token of Microsoft Entra, which takes the place of the user and the password. Only with `tls`.
+    pub token: str = ""
     /// Empty to choose none.
     pub database: str = ""
     /// Whether to use strict encryption, which is TLS from the first byte, and to check the server's certificate.

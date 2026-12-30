@@ -75,12 +75,13 @@ pub fn connect_over(config: Config, move socket: std.os.Fd, move roots: tls.Trus
 
 priv fn start(config: Config, move plain: Wire, move roots: tls.TrustStore, until: u64) -> Conn
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if config.token != "" && !config.tls { (move plain).close(); fail Error.Config("An access token is only sent with TLS.") }
     let w = if config.tls { (move plain).secure(config.host, move roots, until)? } else { plain }
     let c = Conn { wire: w, rx: std.bytes.Bytes.new() }
     let done: Result<(), Error> = try {
-        c.send(PRELOGIN, prelogin(), until)?
-        check_prelogin(c.message(until)?, config.tls)?
-        c.send(LOGIN, login(config)?, until)?
+        c.send(PRELOGIN, prelogin(config.token != ""), until)?
+        let echo = check_prelogin(c.message(until)?, config.tls)?
+        c.send(LOGIN, login(config, echo)?, until)?
         c.running = true
         while c.token(until)? != .End {}
         .Ok(())
@@ -89,28 +90,38 @@ priv fn start(config: Config, move plain: Wire, move roots: tls.TrustStore, unti
     move c
 }
 
-/// Says that this client either is encrypted already, or cannot do it.
-priv fn prelogin() -> std.bytes.Bytes {
+/// Says that this client either is encrypted already, or cannot do it, and whether it has a token.
+priv fn prelogin(token: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
+    if token {
+        out.push_bytes([0, 0, 16, 0, 6, 1, 0, 22, 0, 1, 6, 0, 23, 0, 1, 0xff])
+        out.push_bytes([17, 0, 0, 0, 0, 0, 2, 1])
+        return out
+    }
     // Each part has a kind, a place and a length, with the high byte first.
     out.push_bytes([0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff])
     out.push_bytes([17, 0, 0, 0, 0, 0, 2])
     out
 }
 
-priv fn check_prelogin(answer: std.bytes.Bytes, encrypted: bool) fails { Error } {
+/// Returns what the server says about tokens, which the login repeats.
+priv fn check_prelogin(answer: std.bytes.Bytes, encrypted: bool) -> bool fails { Error } {
     let at: u64 = 0
+    let echo = false
     while at + 5 <= answer.len() && answer.byte(at) != 0xff {
         let place = answer.byte(at + 1).to_u64() << 8 | answer.byte(at + 2).to_u64()
         if answer.byte(at) == 1 && place < answer.len() && !encrypted && (answer.byte(place) == 1 || answer.byte(place) == 3) { fail Error.Tls("The server only takes encrypted connections.") }
+        if answer.byte(at) == 6 && place < answer.len() { echo = answer.byte(place) == 1 }
         at += 5
     }
     if at >= answer.len() || at == 0 { fail Error.Protocol("This is not SQL Server.") }
+    echo
 }
 
-/// The message that logs in.
-priv fn login(config: Config) -> std.bytes.Bytes fails { Error } {
-    for text in [config.user.clone(), config.password.clone(), config.database.clone(), config.host.clone(), config.app_name.clone()] { if std.utf16.utf8_to_utf16(text).len() > 128 { fail Error.Config("A name or the password is too long for SQL Server.") } }
+/// The message that logs in. With a token, `echo` is what the server said about those.
+priv fn login(config: Config, echo: bool) -> std.bytes.Bytes fails { Error } {
+    let (user, password) = if config.token == "" { (config.user.clone(), config.password.clone()) } else { ("", "") }
+    for text in [user.clone(), password.clone(), config.database.clone(), config.host.clone(), config.app_name.clone()] { if std.utf16.utf8_to_utf16(text).len() > 128 { fail Error.Config("A name or the password is too long for SQL Server.") } }
     let head = std.bytes.Bytes.new()
     head.push_u32_le(0x74000004)
     head.push_u32_le(16384)
@@ -121,9 +132,9 @@ priv fn login(config: Config) -> std.bytes.Bytes fails { Error } {
     let data = std.bytes.Bytes.new()
     let start: u64 = 94
     let hidden = std.bytes.Bytes.new()
-    for b in utf16(config.password).into_vec() { hidden.push_byte((b << 4 | b >> 4) ^ 0xa5) }
+    for b in utf16(password).into_vec() { hidden.push_byte((b << 4 | b >> 4) ^ 0xa5) }
     add(mut head, mut data, start, utf16(""))
-    add(mut head, mut data, start, utf16(config.user))
+    add(mut head, mut data, start, utf16(user))
     add(mut head, mut data, start, hidden)
     add(mut head, mut data, start, utf16(config.app_name))
     add(mut head, mut data, start, utf16(config.host))
@@ -139,6 +150,15 @@ priv fn login(config: Config) -> std.bytes.Bytes fails { Error } {
     for _ in 0..3 { add(mut head, mut data, start, utf16("")) }
     head.push_u32_le(0)
     let features = start + data.len()
+    if config.token != "" {
+        let token = utf16(config.token)
+        data.push_byte(2)
+        data.push_u32_le((token.len() + 5).to_u32())
+        // The kind of the token, and the lowest bit for the echo.
+        data.push_byte(if echo { 3 } else { 2 })
+        data.push_u32_le(token.len().to_u32())
+        data.push_bytes(token.view_of())
+    }
     // Send UTF-8 as it is.
     data.push_bytes([0x0a, 1, 0, 0, 0, 1, 0xff])
     let out = std.bytes.Bytes.new()

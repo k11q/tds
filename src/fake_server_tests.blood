@@ -76,3 +76,87 @@ test "a database at another address is reported" {
         assert talk(words, "sslmode=disable")?.0 == .Some(.Moved { host: "a.b", port: 1444 })
     }
 }
+
+/// Speaks TLS as `localhost`, with what `testdata` has.
+priv fn tls_server() -> tls.TlsServer needs { std.sys.Fs } fails { std.sys.IoError, tls.ServerConfigError } {
+    let identity = tls.ServerIdentity.from_pem(std.sys.Fs.read("testdata/server.pem")?, std.sys.Fs.read("testdata/server.key")?, ["localhost"])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["tds/8.0"] })?
+}
+
+priv fn secured(server: tls.TlsServer, move fd: std.os.Fd) -> tls.io.Stream needs { std.sys.Net } fails { tls.Error } {
+    loop (hs = tls.io.Handshake.server_manual(server, move fd, [7; 32])) {
+        match move hs.advance()? { .Open { stream } => break stream, .Waiting { hs: next } => continue(next) }
+    }
+}
+
+/// Why a client does not get in that trusts what `testdata` has.
+priv fn trouble(config: Config) -> Option<Error> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let roots = tls.TrustStore.from_pem(std.sys.Fs.read("testdata/ca.pem") ?? []) ?? tls.TrustStore.new()
+    match try connect_with_roots(config, move roots) { .Ok(c) => { c.close(); .None }, .Err(e) => .Some(e) }
+}
+
+/// Everything until a packet that is the last of its message, without the heads of the packets.
+priv fn heard(move stream: tls.io.Stream) -> (tls.io.Stream, std.bytes.Bytes) needs { std.sys.Net } {
+    let (all, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let at: u64 = 0
+    loop (s = stream) {
+        while all.len() >= at + 8 {
+            let size = all.byte(at + 2).to_u64() << 8 | all.byte(at + 3).to_u64()
+            if all.len() < at + size { break }
+            out.push_bytes(all.view_range(at + 8, at + size))
+            if all.byte(at + 1) & 1 == 1 { return (s, out) }
+            at += size
+        }
+        let (next, flow) = s.read(mut all)
+        if !(flow is .Moved { .. }) { return (next, out) }
+        continue(next)
+    }
+}
+
+/// Lets one client in, and returns what it said first, and to log in.
+priv fn log_in_once(server: tls.TlsServer, listener: std.os.Fd, echo: bool) -> (std.bytes.Bytes, std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, tls.Error } {
+    let (s, first) = heard(secured(server, std.sys.Net.accept(listener)?)?)
+    let (s, _) = s.write(packet([0, 0, 11, 0, 1, 6, 0, 12, 0, 1, 0xff, 2, if echo { 1 } else { 0 }]).view_of())
+    let (s, second) = heard(s)
+    let (s, _) = s.write(packet([0xae, 2, 0, 0, 0, 0, 0xff, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).view_of())
+    s.close()
+    (first, second)
+}
+
+test "a token takes the place of the user and the password" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Longer than one packet.
+        let token = "ey${"J0".repeat(3000)}"
+        for echo in [false, true] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let config = Config { host: "localhost", port: std.sys.Net.local_port(listener)?, user: "me", password: "secret", token: token.clone(), database: "shop", connect_timeout_ms: 5000 }
+            let server = tls_server()?
+            defer server.close()
+            let (heard, why) = scope {
+                let client = fork { trouble(config) }
+                let heard: Option<(std.bytes.Bytes, std.bytes.Bytes)> = try log_in_once(server, listener, echo)
+                (heard, client.join_ok())
+            }
+            let .Some((first, second)) = heard else { assert false; return }
+            assert why is .None && first.view_of() == [0u8, 0, 16, 0, 6, 1, 0, 22, 0, 1, 6, 0, 23, 0, 1, 0xff, 17, 0, 0, 0, 0, 0, 2, 1]
+            // The user and the password have no letters.
+            assert second.view_range(42, 44) == [0u8, 0] && second.view_range(46, 48) == [0u8, 0]
+            let place = second.byte(56).to_u64() | second.byte(57).to_u64() << 8
+            let at = second.byte(place).to_u64() | second.byte(place + 1).to_u64() << 8
+            let size = 2 * token.len()
+            assert second.byte(at) == 2 && second.byte(at + 5) == if echo { 3 } else { 2 }
+            assert second.byte(at + 6).to_u64() | second.byte(at + 7).to_u64() << 8 == size
+            assert second.view_range(at + 10, at + 10 + size) == utf16(token).view_of() && second.byte(at + 10 + size) == 0x0a
+        }
+    }
+}
+
+test "a token is never sent without encryption" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = Config { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, user: "me", token: "t", tls: false }
+        assert trouble(config) == .Some(.Config("An access token is only sent with TLS."))
+    }
+}
