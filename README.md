@@ -13,7 +13,7 @@ Add this to `package.blood`, then run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "tds", source: .Git { url: "https://github.com/k11q/tds.git", tag: "v0.2.1" }, caps: [.Clock, .Fs, .Net, .Random] }
+    Dep { name: "tds", source: .Git { url: "https://github.com/k11q/tds.git", tag: "v0.3.0" }, caps: [.Clock, .Fs, .Net, .Random] }
 ]
 ```
 
